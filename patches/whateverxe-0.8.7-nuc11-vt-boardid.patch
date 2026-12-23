@@ -1,0 +1,208 @@
+diff -ruN a/WhateverXe/kern_host.cpp b/WhateverXe/kern_host.cpp
+--- a/WhateverXe/kern_host.cpp	2026-12-01 18:13:50.000000000 +0800
++++ b/WhateverXe/kern_host.cpp	2026-12-02 20:54:21.000059967 +0800
+@@ -7,6 +7,7 @@
+ #include <Headers/kern_disasm.hpp>
+ #include "kern_xelp_device.hpp"
+ #include "kern_xe_data_access.hpp"
++#include "kern_nuc11_vt_boardid.hpp"
+ #include "kern_backlight_profile.hpp"
+ #include <Headers/kern_api.hpp>
+ #include <Headers/kern_iokit.hpp>
+@@ -84,6 +85,7 @@
+                 profile.family==XELP::Family::AlderLakeP))xe.processKernel(patcher,info);
+  if(active) {
+   XeDataAccess::processKernel(patcher);
++  NUC11VTBoardId::processKernel(patcher);
+   // Xe admission reads physical PCI identity. Do not install WEG's ID spoof hooks.
+   // WEG normalizes the ME device discovered by Lilu for Apple's name matching.
+   if(auto mei=info->managementEngine) {
+diff -ruN a/WhateverXe/kern_nuc11_vt_boardid.cpp b/WhateverXe/kern_nuc11_vt_boardid.cpp
+--- a/WhateverXe/kern_nuc11_vt_boardid.cpp	1970-01-01 08:00:00.000000000 +0800
++++ b/WhateverXe/kern_nuc11_vt_boardid.cpp	2026-12-02 20:54:21.000059967 +0800
+@@ -0,0 +1,169 @@
++// Scoped VideoToolbox board-id compatibility shim (WhateverXe Issue #214):
++// When running MacPro7,1 (Mac-27AD2F918AE68F61) with Intel Xe iGPU, AppleGVA
++// rejects the iGPU for hardware video acceleration. This hook returns iMac20,1
++// (Mac-CFF7D910A743CAAF) for IOPlatformExpertDevice "board-id" queries ONLY to
++// Apple-signed platform VideoToolbox XPC services (VTDecoderXPCService and
++// VTEncoderXPCService), leaving WindowServer, AGDP, and the rest of macOS
++// untouched as MacPro7,1.
++#include "kern_nuc11_vt_boardid.hpp"
++#include <Headers/kern_api.hpp>
++#include <Headers/kern_patcher.hpp>
++#include <Headers/kern_util.hpp>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IORegistryEntry.h>
++#include <libkern/OSAtomic.h>
++#include <libkern/c++/OSData.h>
++#include <string.h>
++
++struct proc;
++using proc_t = struct proc *;
++
++namespace {
++
++static constexpr char kMacPro71BoardId[] = "Mac-27AD2F918AE68F61";
++static constexpr char kIMac201BoardId[] = "Mac-CFF7D910A743CAAF";
++static constexpr unsigned int kBoardIdChars = sizeof(kMacPro71BoardId) - 1U;
++static_assert(sizeof(kMacPro71BoardId) == sizeof(kIMac201BoardId), "board-id literal lengths must match");
++static_assert(kBoardIdChars == 20U, "unexpected board-id length");
++
++mach_vm_address_t orgCopyProperty {};
++const IORegistryEntry *platformEntry {};
++
++proc_t (*currentProcess)() {};
++int (*procPid)(proc_t) {};
++boolean_t (*atInterruptContext)() {};
++const char *(*signingIdentity)(proc_t) {};
++int (*platformBinary)(proc_t) {};
++int (*signatureValid)(proc_t) {};
++
++bool installed {};
++volatile SInt32 grantCount {};
++
++bool isSupportedOS() {
++	const auto v = getKernelVersion();
++	return v >= KernelVersion::BigSur && v <= KernelVersion::Tahoe;
++}
++
++unsigned int matchMacPro71BoardId(const OSData *data) {
++	if (!data) return 0;
++	const unsigned int len = data->getLength();
++	if (len != kBoardIdChars && len != kBoardIdChars + 1U) return 0;
++	const auto *bytes = static_cast<const char *>(data->getBytesNoCopy());
++	if (!bytes) return 0;
++	if (memcmp(bytes, kMacPro71BoardId, kBoardIdChars) != 0) return 0;
++	if (len == kBoardIdChars + 1U && bytes[kBoardIdChars] != '\0') return 0;
++	return len;
++}
++
++bool isAllowedVTIdentity(const char *ident) {
++	if (!ident) return false;
++	return strcmp(ident, "com.apple.coremedia.videodecoder") == 0 ||
++	       strcmp(ident, "com.apple.coremedia.videoencoder") == 0;
++}
++
++const IORegistryEntry *findMacPro71PlatformEntry() {
++	auto *entry = IORegistryEntry::fromPath("/", gIODTPlane);
++	if (!entry) return nullptr;
++	auto *prop = entry->copyProperty("board-id");
++	if (!prop) {
++		entry->release();
++		return nullptr;
++	}
++	const bool match = matchMacPro71BoardId(OSDynamicCast(OSData, prop)) != 0;
++	prop->release();
++	if (!match) {
++		entry->release();
++		return nullptr;
++	}
++	// Keep one permanent reference to the root IOPlatformExpertDevice singleton
++	// so pointer comparison in wrapCopyProperty can never dangle.
++	return entry;
++}
++
++OSObject *wrapCopyProperty(const IORegistryEntry *self, const char *key) {
++	OSObject *result = FunctionCast(wrapCopyProperty, orgCopyProperty)(self, key);
++	// Fast path: reject non-platform entries, null/other keys, and interrupt context first.
++	if (!result || self != platformEntry || !key || key[0] != 'b' || strcmp(key, "board-id") != 0) {
++		return result;
++	}
++	if (atInterruptContext()) {
++		return result;
++	}
++	const auto *data = OSDynamicCast(OSData, result);
++	const unsigned int matchedLen = matchMacPro71BoardId(data);
++	if (matchedLen == 0) {
++		return result;
++	}
++	proc_t proc = currentProcess();
++	if (!proc || procPid(proc) <= 0) {
++		return result;
++	}
++	if (!platformBinary(proc) || !signatureValid(proc)) {
++		return result;
++	}
++	const char *ident = signingIdentity(proc);
++	if (!isAllowedVTIdentity(ident)) {
++		return result;
++	}
++	OSData *spoofed = OSData::withBytes(kIMac201BoardId, matchedLen);
++	if (!spoofed) {
++		return result;
++	}
++	result->release();
++	OSIncrementAtomic(&grantCount);
++	return spoofed;
++}
++
++} // namespace
++
++void NUC11VTBoardId::processKernel(KernelPatcher &patcher) {
++	if (installed || !isSupportedOS()) return;
++	if (checkKernelArgument("-wex-no-vt-boardid")) {
++		IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeVTBoardId", false);
++		return;
++	}
++	const IORegistryEntry *entry = findMacPro71PlatformEntry();
++	if (!entry) {
++		return;
++	}
++
++	currentProcess = reinterpret_cast<decltype(currentProcess)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_current_proc"));
++	patcher.clearError();
++	procPid = reinterpret_cast<decltype(procPid)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_proc_pid"));
++	patcher.clearError();
++	atInterruptContext = reinterpret_cast<decltype(atInterruptContext)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_ml_at_interrupt_context"));
++	patcher.clearError();
++	signingIdentity = reinterpret_cast<decltype(signingIdentity)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_csproc_get_identity"));
++	patcher.clearError();
++	platformBinary = reinterpret_cast<decltype(platformBinary)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_csproc_get_platform_binary"));
++	patcher.clearError();
++	signatureValid = reinterpret_cast<decltype(signatureValid)>(
++		patcher.solveSymbol(KernelPatcher::KernelID, "_cs_valid"));
++	patcher.clearError();
++
++	if (!currentProcess || !procPid || !atInterruptContext ||
++	    !signingIdentity || !platformBinary || !signatureValid) {
++		entry->release();
++		IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeVTBoardId", false);
++		SYSLOG("wex", "VT board-id shim skipped: missing kernel symbols");
++		return;
++	}
++
++	platformEntry = entry;
++	KernelPatcher::RouteRequest request("__ZNK15IORegistryEntry12copyPropertyEPKc", wrapCopyProperty, orgCopyProperty);
++	const bool routed = patcher.routeMultiple(KernelPatcher::KernelID, &request, 1);
++	const auto err = patcher.getError();
++	patcher.clearError();
++	installed = routed && err == KernelPatcher::Error::NoError && orgCopyProperty != 0;
++	if (!installed) {
++		platformEntry = nullptr;
++		entry->release();
++	}
++	IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeVTBoardId", installed);
++	SYSLOG("wex", "VT board-id shim ready=%d", installed);
++}
+diff -ruN a/WhateverXe/kern_nuc11_vt_boardid.hpp b/WhateverXe/kern_nuc11_vt_boardid.hpp
+--- a/WhateverXe/kern_nuc11_vt_boardid.hpp	1970-01-01 08:00:00.000000000 +0800
++++ b/WhateverXe/kern_nuc11_vt_boardid.hpp	2026-12-02 20:54:21.000059967 +0800
+@@ -0,0 +1,12 @@
++#ifndef KERN_NUC11_VT_BOARDID_HPP
++#define KERN_NUC11_VT_BOARDID_HPP
++
++class KernelPatcher;
++
++namespace NUC11VTBoardId {
++
++void processKernel(KernelPatcher &patcher);
++
++} // namespace NUC11VTBoardId
++
++#endif

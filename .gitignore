@@ -1,0 +1,8 @@
+.DS_Store
+._*
+.omx/
+__pycache__/
+EFI.backup.*/
+com.apple.recovery.boot/BaseSystem.dmg
+com.apple.recovery.boot/BaseSystem.chunklist
+PostInstall/*.pkg
